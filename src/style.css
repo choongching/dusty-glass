@@ -1,0 +1,29 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #161615; overflow: hidden; }
+body { font: 12px/1.4 ui-sans-serif, system-ui, sans-serif; color: #8a8a86; }
+#stage {
+  position: fixed; inset: 0;
+  display: flex; align-items: center; justify-content: center; gap: 3vmin;
+}
+#frame {
+  --size: min(86vmin, 900px);
+  width: var(--size); height: var(--size);
+  position: relative;
+  box-shadow: 0 0 0 1px #2a2a28, 0 30px 80px -20px #000a;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+#frame canvas { width: 100%; height: 100%; display: block; }
+#ref { width: min(86vmin, 900px); height: min(86vmin, 900px); }
+#ref img { width: 100%; height: 100%; object-fit: cover; display: block; }
+body.compare #frame, body.compare #ref { --size: min(46vw, 86vh); width: min(46vw, 86vh); height: min(46vw, 86vh); }
+#hint { position: fixed; left: 12px; bottom: 10px; opacity: .55; pointer-events: none; }
+body.drag #stage { outline: 2px dashed #6a6a66; outline-offset: -12px; }
+.tp-dfwv { width: 300px !important; }
+/* Tuning panel: scroll inside itself instead of running off-screen */
+.tp-dfwv {
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
