@@ -20,13 +20,19 @@
 //     with a dithered boundary so no seam shows (the blur hides the dither)
 //   - aerial haze that grows with the gap, so leaves at the glass stay dark
 //
+// Leaf-on-leaf shading: each 3D layer renders its leaves once from the sun (makeSunDepthMaterial)
+// into a map of "how far toward the sun is the first leaf". A fragment with another leaf between it
+// and the sun gets only what that leaf lets through: direct sun drops to ~T (≈ 10–15 %, diffused),
+// and the sky behind it is partly blocked. Where leaflets overlap, the stack reads darker, as it does
+// for real (two blades pass T², not T).
+//
 // Output is premultiplied and opaque: the leaf outline is geometry (plus the torn edge).
 import * as THREE from 'three/webgpu';
 import {
   float, vec2, vec3, vec4, uv, uniform, attribute, normalViewGeometry, faceDirection,
   mix, pow, clamp, smoothstep, abs, max, dot, normalize, fract, sin,
   Fn, If, Discard, varying, positionLocal, sqrt, log, exp, interleavedGradientNoise, screenCoordinate,
-  mx_noise_float, mx_fractal_noise_float, mx_worley_noise_float,
+  mx_noise_float, mx_fractal_noise_float, mx_worley_noise_float, texture, cos, step,
 } from 'three/tsl';
 
 /** How close (cm) a leaf can get to the pane: the soft stop's knee. */
@@ -42,7 +48,16 @@ export interface LeafUniforms {
   transmit: any; reflect: any; transmitScale: any; frontLight: any;
   /** How much leaf orientation shapes the light (0 = flat silhouette). Surface detail amounts. */
   shapeLight: any; veins: any; mottle: any; wear: any;
+  /** Leaf-on-leaf shading: sun-view projection, depth-from-sun map, its texel (uv), bias (cm),
+   *  the map's reference point, and the strength (0 = off). */
+  sunVP: any; sunMap: any; sunTexel: any; sunBias: any; sunRef: any; overlap: any;
 }
+
+const emptyMap = (() => {
+  const t = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+  t.needsUpdate = true;
+  return t;
+})();
 
 export function makeLeafUniforms(): LeafUniforms {
   return {
@@ -58,7 +73,35 @@ export function makeLeafUniforms(): LeafUniforms {
     transmit: uniform(new THREE.Color(0.07, 0.16, 0.01)), reflect: uniform(new THREE.Color(0.04, 0.07, 0.02)),
     transmitScale: uniform(1), frontLight: uniform(new THREE.Color(0.3, 0.3, 0.3)),
     shapeLight: uniform(0.25), veins: uniform(0.25), mottle: uniform(0.35), wear: uniform(0.4),
+    sunVP: uniform(new THREE.Matrix4()), sunMap: texture(emptyMap), sunTexel: uniform(1 / 1024),
+    sunBias: uniform(0.4), sunRef: uniform(new THREE.Vector3()), overlap: uniform(0),
   };
+}
+
+/** Where a leaf vertex ends up: wind-displaced, then held back by the soft stop at the glass.
+ *  gap' = ½(gap + √(gap² + k²)), so gap' ≈ gap far away and → k/2 at contact. */
+function placeLeaf(u: LeafUniforms, positionNode?: any) {
+  const pos = positionNode ?? positionLocal;
+  const gapRaw = u.glassZ.sub(pos.z);
+  const gapSoft = gapRaw.add(sqrt(gapRaw.mul(gapRaw).add(GLASS_KNEE * GLASS_KNEE))).mul(0.5);
+  return { placed: vec3(pos.x, pos.y, u.glassZ.sub(gapSoft)), gapSoft };
+}
+
+/** Distance (cm) toward the sun from the map's reference point: larger = nearer the sun. */
+const towardSun = (u: LeafUniforms, p: any) => dot(p.sub(u.sunRef), normalize(vec3(u.sunDir)));
+
+/** Leaves seen from the sun: writes (distance toward the sun, 1). Rendered with depth test from a
+ *  camera on the sun side, so each texel keeps the leaf nearest the sun. */
+export function makeSunDepthMaterial(u: LeafUniforms, positionNode?: any) {
+  const { placed } = placeLeaf(u, positionNode);
+  const d = varying(towardSun(u, placed), 'vSunD');
+  const mat = new THREE.MeshBasicNodeMaterial();
+  mat.side = THREE.DoubleSide;
+  mat.positionNode = placed;
+  mat.fragmentNode = vec4(d, 1, 0, 1);
+  mat.depthTest = true;
+  mat.depthWrite = true;
+  return mat;
 }
 
 /** 0 between lines, 1 on a line: periodic thin lines along x·n, softened over w (0..1 of the period). */
@@ -66,12 +109,10 @@ const lines = (x: any, n: number, w: number) => float(1).sub(smoothstep(0, w, ab
 
 export function makeLeafMaterial(u: LeafUniforms, positionNode?: any) {
   // ---- placement: soft stop at the glass -------------------------------------------------
-  // gap' = ½(gap + √(gap² + k²)), so gap' ≈ gap far away and → k/2 at contact.
-  const pos = positionNode ?? positionLocal;
-  const gapRaw = u.glassZ.sub(pos.z);
-  const gapSoft = gapRaw.add(sqrt(gapRaw.mul(gapRaw).add(GLASS_KNEE * GLASS_KNEE))).mul(0.5);
-  const placed = vec3(pos.x, pos.y, u.glassZ.sub(gapSoft));
+  const { placed, gapSoft } = placeLeaf(u, positionNode);
   const gap = varying(gapSoft, 'vGap');
+  const sunClip = varying(u.sunVP.mul(vec4(placed, 1)), 'vSunClip');
+  const selfD = varying(towardSun(u, placed), 'vSunSelf');
 
   // ---- per-vertex data ---------------------------------------------------------------------
   const leaf = attribute('leaf', 'vec4');
@@ -132,7 +173,23 @@ export function makeLeafMaterial(u: LeafUniforms, positionNode?: any) {
   const backWrap = mix(float(1), clamp(dot(n.negate(), L).mul(0.5).add(0.5), 0, 1), S);
   // Looking toward the sun through the leaf: a gentle forward-scatter glow (same for the whole leaf).
   const glow = pow(clamp(dot(V.negate(), L), 0, 1), 6).mul(0.6);
-  const through = vec3(u.sunCol).mul(backWrap.mul(0.8).add(glow)).add(vec3(u.sky).mul(0.9));
+  // Another leaf between this one and the sun? Four jittered taps of the sun map: a soft edge
+  // (the sun disc and the shading leaf's own diffusion), and the slice blur hides the dither.
+  const suv = vec2(sunClip.x.mul(0.5).add(0.5), float(0.5).sub(sunClip.y.mul(0.5)));
+  const rot = interleavedGradientNoise(screenCoordinate.xy).mul(6.2831853);
+  // (A plain sum, not toVar/addAssign: statements outside an Fn are not recorded into the shader.)
+  let occ: any = float(0);
+  for (let k = 0; k < 4; k++) {
+    const a = rot.add(k * 1.5707963);
+    const o = vec2(cos(a), sin(a)).mul(u.sunTexel).mul(1.5);
+    const m = u.sunMap.sample(suv.add(o)).level(0);
+    occ = occ.add(step(selfD.add(u.sunBias), m.x).mul(m.y));
+  }
+  const shade = occ.mul(0.25).mul(u.overlap);
+  // Shaded: the sun arrives only through the other blade (~12 %), the sky behind is partly blocked.
+  const sunVis = mix(float(1), float(0.12), shade);
+  const skyVis = mix(float(1), float(0.65), shade);
+  const through = vec3(u.sunCol).mul(backWrap.mul(0.8).add(glow)).mul(sunVis).add(vec3(u.sky).mul(0.9).mul(skyVis));
   // On the viewer's side: sky from above and the viewer-side light, softly shaped.
   const skyAbove = vec3(u.sky).mul(mix(float(0.7), n.y.mul(0.5).add(0.5), S));
   const frontTerm = vec3(u.frontLight).mul(mix(float(0.6), clamp(n.z, 0, 1), S));
@@ -164,6 +221,5 @@ export function makeLeafMaterial(u: LeafUniforms, positionNode?: any) {
   mat.depthTest = true;
   mat.depthWrite = true;
   mat.transparent = false;
-  void sin;
   return mat;
 }

@@ -7,6 +7,8 @@
 //   sun   = the leaves' shadow cast by the sun onto the pane: shifted along the sun direction by
 //           gap × tan(sun angle), penumbra ∝ gap × sun disc size. Stored as sunlight transmittance.
 // A frond tip pressed on the glass comes out crisp and dark; its base, further back, melts into haze.
+// Before its slices, a 3D layer renders its leaves once from the sun (the sun map) so a leaf shaded
+// by another reads darker: see leafMaterial.ts.
 import * as THREE from 'three/webgpu';
 import {
   Fn, Loop, float, vec2, vec3, vec4, uv, uniform, texture, instancedDynamicBufferAttribute,
@@ -18,7 +20,7 @@ import { makePlant, stepPlant, emitPlant, type Plant, type InstanceSink, type Wi
 import type { Species } from './params';
 import { rng, range } from './util';
 import { MeshBuilder, buildFrond, frondRoot, defaultFrondStyle, type GlassContact } from './frond';
-import { makeLeafUniforms, makeLeafMaterial } from './leafMaterial';
+import { makeLeafUniforms, makeLeafMaterial, makeSunDepthMaterial } from './leafMaterial';
 import { FrondWind, MAX_FRONDS } from './frondWind';
 
 const MAX_INSTANCES = 6000;
@@ -41,6 +43,13 @@ const CONTACT_GAP_CM = 0.3;
 const CONTACT_CM = 30;
 /** Blur radius (px) above which a slice is blurred at half resolution. */
 const LO_RES_PX = 4;
+/** Sun map size. One map is shared by every layer: each renders its own just before its slices. */
+const SUN_MAP_PX = 1024;
+let sunMap: THREE.RenderTarget | null = null;
+const sharedSunMap = () => (sunMap ??= new THREE.RenderTarget(SUN_MAP_PX, SUN_MAP_PX, {
+  type: THREE.HalfFloatType, depthBuffer: true, generateMipmaps: false,
+  minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+}));
 
 export interface LeafLook {
   sil: THREE.Color; trans: THREE.Color; transAmt: number; front: THREE.Color;
@@ -57,6 +66,10 @@ export class FoliageLayer {
   camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -2000, 2000);
   solid: THREE.Mesh;
   leafU = makeLeafUniforms();
+  private sunScene = new THREE.Scene();
+  private sunMesh: THREE.Mesh;
+  private sunCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private reach = new THREE.Box3(); // where this layer's leaves can be, wind included
   frondWind = new FrondWind();
   private isSolid = false;
   mesh: THREE.InstancedMesh;
@@ -162,6 +175,11 @@ export class FoliageLayer {
     this.solid = new THREE.Mesh(new THREE.BufferGeometry(), makeLeafMaterial(this.leafU, this.frondWind.positionNode()));
     this.solid.frustumCulled = false;
     this.scene.add(this.solid);
+    this.sunMesh = new THREE.Mesh(this.solid.geometry, makeSunDepthMaterial(this.leafU, this.frondWind.positionNode()));
+    this.sunMesh.frustumCulled = false;
+    this.sunScene.add(this.sunMesh);
+    this.leafU.sunMap.value = sharedSunMap().texture;
+    this.leafU.sunTexel.value = 1 / SUN_MAP_PX;
 
     // ---- blur materials -------------------------------------------------
     const disc = Fn(() => {
@@ -233,6 +251,8 @@ export class FoliageLayer {
     const s = scale * Math.max(1, Math.pow(half / 20, 0.35));
     this.solid.geometry.dispose();
     this.solid.geometry = new THREE.BufferGeometry();
+    this.sunMesh.geometry = this.solid.geometry;
+    this.reach.makeEmpty();
     this.frondWind.reset();
     this.isSolid = SOLID.includes(species);
     if (this.isSolid) {
@@ -261,9 +281,12 @@ export class FoliageLayer {
       }
       if (count > 0) {
         this.solid.geometry = mb.toGeometry(tilt);
+        this.sunMesh.geometry = this.solid.geometry;
         this.solid.geometry.computeBoundingBox();
         const bb = this.solid.geometry.boundingBox!;
         const margin = maxLen * 0.12; // wind sway toward / away from the glass
+        this.reach.copy(bb).expandByScalar(margin);
+        this.reach.max.z = Math.min(this.reach.max.z, depthCm); // the soft stop: never past the glass
         // The soft stop keeps every leaf a few mm behind the glass.
         this.gapMin = Math.max(0.2, depthCm - bb.max.z - margin);
         this.gapMax = Math.max(this.gapMin * 1.01, depthCm - bb.min.z + margin);
@@ -357,6 +380,54 @@ export class FoliageLayer {
     this.srcSunH.value = this.sunH.texture;
   }
 
+  /** The shared sun map (for the debug console). */
+  get sunMapRT() { return sharedSunMap(); }
+
+  /** Leaves as seen from the sun, into the shared sun map, with a camera fitted to this layer. */
+  private renderSunMap(renderer: THREE.WebGPURenderer) {
+    const u = this.leafU;
+    if (u.overlap.value <= 0 || this.reach.isEmpty()) return;
+    const L = (u.sunDir.value as THREE.Vector3).clone().normalize();
+    // Only what can shade a visible leaf matters: the view square, widened by how far the sun's
+    // slant carries a shadow across the layer's depth.
+    const box = this.reach.clone();
+    const depth = box.max.z - box.min.z;
+    const slant = Math.hypot(L.x, L.y) / Math.max(0.2, Math.abs(L.z));
+    const lim = this.half * 1.05 + depth * slant;
+    box.min.x = Math.max(box.min.x, -lim); box.max.x = Math.min(box.max.x, lim);
+    box.min.y = Math.max(box.min.y, -lim); box.max.y = Math.min(box.max.y, lim);
+    const c = box.getCenter(new THREE.Vector3());
+    const cam = this.sunCam;
+    cam.position.copy(c).addScaledVector(L, 1000);
+    cam.up.set(0, 1, 0);
+    cam.lookAt(c);
+    cam.updateMatrixWorld();
+    // Fit the frustum to the box as the sun sees it.
+    const v = new THREE.Vector3();
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z)
+        .applyMatrix4(cam.matrixWorldInverse);
+      x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y);
+      z0 = Math.min(z0, v.z); z1 = Math.max(z1, v.z);
+    }
+    cam.left = x0; cam.right = x1; cam.bottom = y0; cam.top = y1;
+    cam.near = -z1 - 5; cam.far = -z0 + 5;
+    cam.updateProjectionMatrix();
+    (u.sunVP.value as THREE.Matrix4).multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    (u.sunRef.value as THREE.Vector3).copy(c);
+    // A texel spans this many cm; a blade nearly edge-on to the sun changes depth fast across it.
+    const texelCm = Math.max(x1 - x0, y1 - y0) / SUN_MAP_PX;
+    u.sunBias.value = 0.35 + texelCm * 2;
+
+    const map = sharedSunMap();
+    renderer.autoClear = true;
+    renderer.setRenderTarget(map);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    renderer.render(this.sunScene, cam);
+  }
+
   /**
    * Render the layer, slice by slice, far to near, and stack the results.
    * optics(gap) gives the blur radii and sun shift for a slice at that gap.
@@ -405,6 +476,7 @@ export class FoliageLayer {
     }
     const n = lo.length;
     this.slices = n;
+    if (this.isSolid) this.renderSunMap(renderer);
 
     for (let k = n - 1; k >= 0; k--) {
       u.sliceLo.value = lo[k];

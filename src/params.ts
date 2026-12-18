@@ -55,6 +55,7 @@ export const defaults = {
     veins: 0.2, // faint parallel veins
     mottle: 0.3, // soft patches of thicker and thinner tissue
     wear: 0.25, // browning of old tips and margins, rare spots
+    overlap: 0.85, // leaf-on-leaf shading: a leaf with another between it and the sun gets only what that one lets through
     tipTouch: 0.35, // layers within 30 cm of the glass: share of leaflets whose tips reach and press on it
   },
   layers: [

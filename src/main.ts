@@ -125,6 +125,7 @@ function applyLook() {
     lu.veins.value = LV.veins;
     lu.mottle.value = LV.mottle;
     lu.wear.value = LV.wear;
+    lu.overlap.value = LV.overlap;
     layers[i].setLook({
       sil: new THREE.Color(LV.silhouette),
       trans: new THREE.Color(LV.translucent).multiplyScalar(L.skyIntensity * (0.6 + 0.4 * L.sunIntensity)),

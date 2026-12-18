@@ -54,6 +54,7 @@ export function buildPanel(p: Params, onChange: (k: ChangeKind) => void, actions
   add(L3, p.leaves, 'veins', 'look', { min: 0, max: 1 });
   add(L3, p.leaves, 'mottle', 'look', { min: 0, max: 1 });
   add(L3, p.leaves, 'wear', 'look', { min: 0, max: 1 });
+  add(L3, p.leaves, 'overlap', 'look', { label: 'overlap shade', min: 0, max: 1 });
   add(L3, p.leaves, 'tipTouch', 'structure', { label: 'tip touch', min: 0, max: 1 });
 
   const speciesOpts = Object.fromEntries(SPECIES.map((s) => [s, s]));
